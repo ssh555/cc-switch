@@ -7,6 +7,7 @@
     "dev": "pnpm tauri dev",
     "build": "pnpm tauri build",
     "build:local": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-local.ps1",
+    "build:local:deploy": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-local.ps1 -Deploy -Launch",
     "tauri": "tauri",
     "dev:renderer": "vite",
     "build:renderer": "vite build",
