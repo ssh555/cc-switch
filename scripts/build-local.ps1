@@ -25,7 +25,22 @@ New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
 Push-Location $repoRoot
 try {
     if (-not $SkipInstall) {
-        & pnpm.cmd dlx pnpm@10.12.3 install --force --frozen-lockfile --store-dir $StoreDir
+        $installArgs = @(
+            'dlx',
+            'pnpm@10.12.3',
+            'install',
+            '--frozen-lockfile',
+            '--store-dir',
+            $StoreDir
+        )
+        $modulesMetadata = Join-Path $repoRoot 'node_modules\.modules.yaml'
+        $pnpmMatches = (Test-Path -LiteralPath $modulesMetadata) -and
+            [bool](Select-String -LiteralPath $modulesMetadata -SimpleMatch 'packageManager: pnpm@10.12.3' -Quiet)
+        if (-not $pnpmMatches) {
+            $installArgs += '--force'
+        }
+
+        & pnpm.cmd @installArgs
         if ($LASTEXITCODE -ne 0) {
             throw "pnpm install failed with exit code $LASTEXITCODE"
         }
