@@ -6125,6 +6125,70 @@ mod stale_system_proxy_refusal {
     }
 }
 
+#[test]
+fn guardian_chat_request_is_forced_non_streaming() {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-codex-guardian", "reviewer".parse().unwrap());
+    let mut body = json!({
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+
+    assert!(force_codex_guardian_chat_non_streaming(&headers, &mut body));
+    assert_eq!(body["stream"], false);
+    assert!(body.get("stream_options").is_none());
+}
+
+#[test]
+fn guardian_body_instruction_fallback_is_forced_non_streaming_without_header() {
+    let headers = axum::http::HeaderMap::new();
+    let mut body = json!({
+        "instructions": "You are judging one planned coding-agent action.\nAssess the exact action.",
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+
+    assert!(force_codex_guardian_chat_non_streaming(&headers, &mut body));
+    assert_eq!(body["stream"], false);
+    assert!(body.get("stream_options").is_none());
+}
+
+#[test]
+fn guardian_body_approval_markers_fallback_is_forced_non_streaming_without_header() {
+    let headers = axum::http::HeaderMap::new();
+    let mut body = json!({
+        "input": [
+            {"role": "user", "content": "ordinary context"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": ">>> APPROVAL REQUEST START"},
+                    {"type": "input_text", "text": "Planned action JSON:\n{\"command\":[\"powershell.exe\"]}"}
+                ]
+            }
+        ],
+        "stream": true
+    });
+
+    assert!(force_codex_guardian_chat_non_streaming(&headers, &mut body));
+    assert_eq!(body["stream"], false);
+}
+
+#[test]
+fn ordinary_chat_request_keeps_streaming() {
+    let headers = axum::http::HeaderMap::new();
+    let original = json!({
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+    let mut body = original.clone();
+
+    assert!(!force_codex_guardian_chat_non_streaming(
+        &headers, &mut body
+    ));
+    assert_eq!(body, original);
+}
+
 /// 系统代理在应用运行期间退出时的端到端行为
 ///
 /// 用 `0.0.0.0` 访问本机服务：它不算本机地址（本机地址走直连客户端，碰不到这个问题），

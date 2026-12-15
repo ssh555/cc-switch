@@ -71,6 +71,86 @@ use tauri::Manager;
 use tokio::sync::RwLock;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
+const CODEX_GUARDIAN_INSTRUCTION_MARKER: &str = "You are judging one planned coding-agent action.";
+const CODEX_GUARDIAN_APPROVAL_MARKER: &str = ">>> APPROVAL REQUEST START";
+const CODEX_GUARDIAN_PLANNED_ACTION_MARKER: &str = "Planned action JSON:";
+
+pub(crate) fn is_codex_guardian_review(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-codex-guardian")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("reviewer"))
+}
+
+pub(crate) fn is_codex_guardian_review_request(
+    headers: &axum::http::HeaderMap,
+    body: &Value,
+) -> bool {
+    is_codex_guardian_review(headers)
+        || body
+            .pointer("/metadata/thread_source")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == "guardian_review")
+        || body
+            .pointer("/client_metadata/thread_source")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == "guardian_review")
+        || body
+            .get("instructions")
+            .is_some_and(|value| value_contains_text(value, CODEX_GUARDIAN_INSTRUCTION_MARKER))
+        || body.get("input").is_some_and(codex_guardian_input_matches)
+}
+
+fn codex_guardian_input_matches(input: &Value) -> bool {
+    let Some(items) = input.as_array() else {
+        return false;
+    };
+
+    let mut approval_marker = false;
+    let mut planned_action_marker = false;
+    for item in items.iter().rev().take(8) {
+        approval_marker |= value_contains_text(item, CODEX_GUARDIAN_APPROVAL_MARKER);
+        planned_action_marker |= value_contains_text(item, CODEX_GUARDIAN_PLANNED_ACTION_MARKER);
+        if approval_marker && planned_action_marker {
+            return true;
+        }
+    }
+    false
+}
+
+fn value_contains_text(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(needle),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| value_contains_text(value, needle)),
+        Value::Object(values) => values
+            .values()
+            .any(|value| value_contains_text(value, needle)),
+        _ => false,
+    }
+}
+
+pub(super) fn force_codex_guardian_chat_non_streaming(
+    headers: &axum::http::HeaderMap,
+    body: &mut Value,
+) -> bool {
+    let header_match = is_codex_guardian_review(headers);
+    let body_match = !header_match && is_codex_guardian_review_request(headers, body);
+    if !header_match && !body_match {
+        return false;
+    }
+    body["stream"] = Value::Bool(false);
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("stream_options");
+    }
+    if body_match {
+        log::warn!(
+            "[Codex] Guardian review detected from request body fallback; forced Chat request to non-streaming"
+        );
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexUpstreamFormat {
@@ -2029,6 +2109,9 @@ impl RequestForwarder {
         privacy_dirty |= codex_responses_to_chat || codex_responses_to_anthropic || needs_transform;
         let mut request_body = if codex_responses_to_chat {
             let mut mapped_body = mapped_body;
+            if force_codex_guardian_chat_non_streaming(headers, &mut mapped_body) {
+                log::debug!("[Codex] Forced Guardian review Chat request to non-streaming");
+            }
             let explicit_prompt_cache_key = mapped_body
                 .get("prompt_cache_key")
                 .and_then(|value| value.as_str())
