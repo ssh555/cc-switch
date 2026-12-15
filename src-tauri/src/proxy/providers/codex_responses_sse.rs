@@ -144,6 +144,59 @@ pub(crate) fn response_failed(response: &Value) -> Bytes {
     )
 }
 
+/// Expand one complete Responses object into the event lifecycle expected by
+/// Codex. Used when an upstream was deliberately buffered before conversion.
+pub(crate) fn responses_sse_events_from_response(response: &Value) -> Vec<Bytes> {
+    let mut started = response.clone();
+    started["status"] = json!("in_progress");
+    started["output"] = json!([]);
+
+    let mut events = vec![response_created(&started), response_in_progress(&started)];
+    if let Some(output) = response.get("output").and_then(Value::as_array) {
+        for (output_index, item) in output.iter().enumerate() {
+            let output_index = output_index as u32;
+            let mut added = item.clone();
+            if added.get("status").is_some_and(Value::is_string) {
+                added["status"] = json!("in_progress");
+            }
+            events.push(output_item_added(output_index, &added));
+
+            match item.get("type").and_then(Value::as_str) {
+                Some("function_call") => {
+                    if let (Some(item_id), Some(arguments)) = (
+                        item.get("id").and_then(Value::as_str),
+                        item.get("arguments").and_then(Value::as_str),
+                    ) {
+                        events.push(function_call_arguments_done(
+                            output_index,
+                            item_id,
+                            arguments,
+                        ));
+                    }
+                }
+                Some("custom_tool_call") => {
+                    if let (Some(item_id), Some(input)) = (
+                        item.get("id").and_then(Value::as_str),
+                        item.get("input").and_then(Value::as_str),
+                    ) {
+                        events.push(custom_tool_call_input_done(output_index, item_id, input));
+                    }
+                }
+                _ => {}
+            }
+            events.push(output_item_done(output_index, item));
+        }
+    }
+
+    let terminal = match response.get("status").and_then(Value::as_str) {
+        Some("failed") => response_failed(response),
+        Some("incomplete") => response_incomplete(response),
+        _ => response_completed(response),
+    };
+    events.push(terminal);
+    events
+}
+
 // ---------------------------------------------------------------------------
 // Generic output-item add/done (item value supplied by the caller)
 // ---------------------------------------------------------------------------
@@ -502,5 +555,41 @@ mod tests {
             .contains("\"type\":\"response.function_call_arguments.delta\""));
         assert!(body(&function_call_arguments_done(1, "fc_x", "{\"a\":1}"))
             .contains("\"arguments\":\"{\\\"a\\\":1}\""));
+    }
+
+    #[test]
+    fn complete_response_expands_to_ordered_sse_lifecycle() {
+        let response = json!({
+            "id": "resp_guardian",
+            "status": "completed",
+            "model": "deepseek",
+            "output": [{
+                "id": "msg_guardian",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "{\"outcome\":\"allow\"}",
+                    "annotations": []
+                }]
+            }]
+        });
+        let events = responses_sse_events_from_response(&response);
+        let rendered: String = events
+            .iter()
+            .map(|event| String::from_utf8(event.to_vec()).unwrap())
+            .collect();
+        for event_type in [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.output_item.done",
+            "response.completed",
+        ] {
+            assert!(rendered.contains(&format!("event: {event_type}")));
+        }
+        assert!(rendered.contains("{\\\"outcome\\\":\\\"allow\\\"}"));
+        assert!(!rendered.contains("event: response.failed"));
     }
 }

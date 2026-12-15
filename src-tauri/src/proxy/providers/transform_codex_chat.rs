@@ -540,6 +540,11 @@ pub fn responses_to_chat_completions_with_reasoning(
             result[*key] = value.clone();
         }
     }
+    if !compaction {
+        if let Some(response_format) = responses_text_format_to_chat_response_format(&body) {
+            result["response_format"] = response_format;
+        }
+    }
     drop_responses_only_stream_options(&mut result);
 
     // Strict OpenAI-compatible upstreams (vLLM, enterprise gateways) reject
@@ -563,6 +568,37 @@ pub fn responses_to_chat_completions_with_reasoning(
     super::transform::inject_openai_stream_include_usage(&mut result);
 
     Ok(result)
+}
+
+fn responses_text_format_to_chat_response_format(body: &Value) -> Option<Value> {
+    let format = body.get("text")?.get("format")?.as_object()?;
+    match format.get("type").and_then(Value::as_str)? {
+        "json_schema" => {
+            let name = format
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("codex_output_schema");
+            let schema = format
+                .get("schema")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            let strict = format
+                .get("strict")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": name,
+                    "schema": schema,
+                    "strict": strict
+                }
+            }))
+        }
+        "json_object" => Some(json!({ "type": "json_object" })),
+        _ => None,
+    }
 }
 
 /// `stream_options.reasoning_summary_delivery` 是 Responses 协议的字段（Codex 以为在跟
@@ -2318,6 +2354,194 @@ fn responses_tool_choice_to_chat(tool_choice: &Value, tool_context: &CodexToolCo
         }
         _ => tool_choice.clone(),
     }
+}
+
+const GUARDIAN_ASSESSMENT_FIELD_MARKERS: &[&str] = &[
+    "\"risk_level\"",
+    "\"user_authorization\"",
+    "\"outcome\"",
+    "\"p_deny\"",
+    "\"rationale\"",
+];
+
+pub(crate) fn drop_unnamed_guardian_tool_calls(body: &mut Value) -> usize {
+    let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for choice in choices {
+        let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if !guardian_message_has_text(message.get("content")) {
+            continue;
+        }
+
+        if let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            let before = tool_calls.len();
+            tool_calls.retain(|call| {
+                call.pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.trim().is_empty())
+            });
+            dropped += before - tool_calls.len();
+            if tool_calls.is_empty() {
+                message.remove("tool_calls");
+            }
+        }
+
+        if message
+            .get("function_call")
+            .and_then(|call| call.get("name"))
+            .and_then(Value::as_str)
+            .is_none_or(|name| name.trim().is_empty())
+            && message.contains_key("function_call")
+        {
+            message.remove("function_call");
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+fn guardian_message_has_text(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Array(parts)) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+        }),
+        _ => false,
+    }
+}
+
+/// Complete Guardian JSON when the model omitted only the outer object braces
+/// or wrapped the object in a Markdown fence/prose fragment.
+///
+/// This is deliberately a structural repair. The proxy does not decide whether
+/// the assessment is policy-valid; Codex validates its fields after parsing.
+pub(crate) fn complete_guardian_assessment_json(body: &mut Value) -> Option<usize> {
+    let choices = body.get("choices")?.as_array()?;
+    if choices.len() != 1 {
+        return None;
+    }
+    let message = choices.first()?.get("message")?.as_object()?;
+    let original = message.get("content")?.as_str()?;
+    let repaired = complete_guardian_assessment_text(original)?;
+    let original_len = original.len();
+    body["choices"][0]["message"]["content"] = Value::String(repaired);
+    Some(original_len)
+}
+
+fn complete_guardian_assessment_text(text: &str) -> Option<String> {
+    let raw_trimmed = text.trim();
+    let trimmed = strip_markdown_fence(raw_trimmed);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .is_some_and(|value| value.is_object())
+    {
+        return (trimmed != raw_trimmed).then(|| trimmed.to_string());
+    }
+
+    let candidate = if let Some(start) = trimmed.find('{') {
+        extract_balanced_object(&trimmed[start..]).unwrap_or(&trimmed[start..])
+    } else {
+        let Some(start) = GUARDIAN_ASSESSMENT_FIELD_MARKERS
+            .iter()
+            .filter_map(|marker| trimmed.find(marker))
+            .min()
+        else {
+            return complete_guardian_outcome_suffix(trimmed);
+        };
+        let candidate = &trimmed[start..];
+        match candidate.rfind('}') {
+            Some(end) => &candidate[..=end],
+            None => candidate,
+        }
+    };
+
+    let candidate = candidate.trim();
+    let has_open = candidate.starts_with('{');
+    let has_close = candidate.ends_with('}');
+    let completed = match (has_open, has_close) {
+        (true, true) => candidate.to_string(),
+        (true, false) => format!("{candidate}}}"),
+        (false, true) => format!("{{{candidate}"),
+        (false, false) => format!("{{{candidate}}}"),
+    };
+
+    if serde_json::from_str::<Value>(&completed)
+        .ok()
+        .is_some_and(|value| value.is_object())
+    {
+        return Some(completed);
+    }
+
+    complete_guardian_outcome_suffix(trimmed)
+}
+
+fn complete_guardian_outcome_suffix(text: &str) -> Option<String> {
+    let allow_count = text.matches("\"allow\"").count();
+    let deny_count = text.matches("\"deny\"").count();
+    let outcome = match (allow_count, deny_count) {
+        (1, 0) if text.rfind("\"allow\"}").is_some() => "allow",
+        (0, 1) if text.rfind("\"deny\"}").is_some() => "deny",
+        _ => return None,
+    };
+    Some(format!(r#"{{"outcome":"{outcome}"}}"#))
+}
+
+fn strip_markdown_fence(text: &str) -> &str {
+    let mut value = text.trim();
+    if let Some(rest) = value.strip_prefix("```") {
+        value = rest
+            .find('\n')
+            .map(|line_end| &rest[line_end + 1..])
+            .unwrap_or(rest)
+            .trim();
+    }
+    if let Some(rest) = value.strip_suffix("```") {
+        value = rest.trim_end();
+    }
+    value
+}
+
+fn extract_balanced_object(text: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&text[..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
 }
 
 /// Convert a non-streaming Chat Completions response into a Responses response,

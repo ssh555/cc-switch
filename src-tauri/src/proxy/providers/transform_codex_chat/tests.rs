@@ -672,6 +672,298 @@ fn responses_request_without_stream_omits_stream_options() {
 }
 
 #[test]
+fn responses_text_format_maps_to_chat_response_format() {
+    let input = json!({
+        "model": "deepseek-v4-flash",
+        "input": [{"role": "user", "content": "review this action"}],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "codex_output_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "outcome": {"type": "string", "enum": ["allow", "deny"]},
+                        "rationale": {"type": "string"}
+                    },
+                    "required": ["outcome"]
+                },
+                "strict": false
+            },
+            "verbosity": "low"
+        }
+    });
+
+    let result = responses_to_chat_completions_with_reasoning(input, None, true).unwrap();
+
+    assert_eq!(result["response_format"]["type"], "json_schema");
+    assert_eq!(
+        result["response_format"]["json_schema"]["name"],
+        "codex_output_schema"
+    );
+    assert_eq!(
+        result["response_format"]["json_schema"]["schema"]["properties"]["outcome"]["enum"],
+        json!(["allow", "deny"])
+    );
+    assert_eq!(result["response_format"]["json_schema"]["strict"], false);
+    assert!(result.get("text").is_none());
+}
+
+#[test]
+fn guardian_incomplete_json_structure_is_completed() {
+    for (raw, finish_reason, expected) in [
+        (
+            r#"."outcome":"allow"}"#,
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#" it."outcome":"allow"}"#,
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#" authorization.come":"allow"}"#,
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#" risk.":"allow"}"#,
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (r#"."allow"}"#, json!("stop"), r#"{"outcome":"allow"}"#),
+        (
+            r#" file."outcome":"allow"}"#,
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#"."outcome":"deny"}"#,
+            json!("length"),
+            r#"{"outcome":"deny"}"#,
+        ),
+        (
+            r#" file."outcome":"allow"}"#,
+            Value::Null,
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#" file."outcome":"allow""#,
+            json!("length"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#" file."outcome":"deny""#,
+            Value::Null,
+            r#"{"outcome":"deny"}"#,
+        ),
+        (
+            r#""risk_level":"low","user_authorization":"high","outcome":"allow","p_deny":4,"rationale":"authorized.""#,
+            json!("length"),
+            r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","p_deny":4,"rationale":"authorized."}"#,
+        ),
+        (
+            "```json\n{\"outcome\":\"deny\"",
+            json!("length"),
+            r#"{"outcome":"deny"}"#,
+        ),
+        (
+            "```json\n{\"outcome\":\"allow\"}\n```",
+            json!("stop"),
+            r#"{"outcome":"allow"}"#,
+        ),
+        (
+            r#"Result: {"status":"unknown"} trailing prose"#,
+            json!("stop"),
+            r#"{"status":"unknown"}"#,
+        ),
+    ] {
+        let mut body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": raw
+                },
+                "finish_reason": finish_reason
+            }]
+        });
+
+        assert_eq!(
+            complete_guardian_assessment_json(&mut body),
+            Some(raw.len())
+        );
+        assert_eq!(body["choices"][0]["message"]["content"], expected);
+    }
+}
+
+#[test]
+fn guardian_complete_json_is_not_rewritten() {
+    let mut body = json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": r#"{"outcome":"allow"}"#},
+            "finish_reason": "stop"
+        }]
+    });
+
+    assert_eq!(complete_guardian_assessment_json(&mut body), None);
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        r#"{"outcome":"allow"}"#
+    );
+}
+
+#[test]
+fn guardian_unrecoverable_or_ambiguous_json_is_untouched() {
+    for body in [
+        json!({
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": r#" file."outcome":"allow"}"#},
+                    "finish_reason": "stop"
+                },
+                {
+                    "message": {"role": "assistant", "content": r#" file."outcome":"deny"}"#},
+                    "finish_reason": "stop"
+                }
+            ]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": r#"{"risk_level":"low","outcome":"allow","rationale":"cut"#
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "no JSON object here"},
+                "finish_reason": "length"
+            }]
+        }),
+        json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": r#""allow" and "deny" are both mentioned"#
+                },
+                "finish_reason": "stop"
+            }]
+        }),
+    ] {
+        let mut body = body;
+        assert_eq!(complete_guardian_assessment_json(&mut body), None);
+    }
+}
+
+#[test]
+fn guardian_structural_repair_leaves_semantics_to_codex() {
+    for (raw, expected) in [
+        (
+            r#""outcome":"maybe","rationale":"not a policy decision""#,
+            r#"{"outcome":"maybe","rationale":"not a policy decision"}"#,
+        ),
+        (
+            r#"{"risk_level":"impossible","outcome":"allow""#,
+            r#"{"risk_level":"impossible","outcome":"allow"}"#,
+        ),
+    ] {
+        let mut body = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": raw},
+                "finish_reason": "content_filter"
+            }]
+        });
+
+        assert_eq!(
+            complete_guardian_assessment_json(&mut body),
+            Some(raw.len())
+        );
+        assert_eq!(body["choices"][0]["message"]["content"], expected);
+    }
+}
+
+#[test]
+fn guardian_unnamed_tool_calls_are_dropped_when_text_exists() {
+    let mut body = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": r#"{"outcome":"allow"}"#,
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"arguments": "{}"}
+                }],
+                "function_call": {"arguments": "{}"}
+            },
+            "finish_reason": "stop"
+        }]
+    });
+
+    assert_eq!(drop_unnamed_guardian_tool_calls(&mut body), 2);
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        r#"{"outcome":"allow"}"#
+    );
+    assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    assert!(body["choices"][0]["message"].get("function_call").is_none());
+}
+
+#[test]
+fn guardian_unnamed_tool_calls_remain_without_text() {
+    let mut body = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"arguments": "{}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    assert_eq!(drop_unnamed_guardian_tool_calls(&mut body), 0);
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn guardian_named_tool_calls_are_preserved() {
+    let mut body = json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": r#"{"outcome":"allow"}"#,
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+
+    assert_eq!(drop_unnamed_guardian_tool_calls(&mut body), 0);
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+}
+
+#[test]
 fn responses_request_merges_include_usage_into_existing_stream_options() {
     let input = json!({
         "model": "kimi-k2.6",

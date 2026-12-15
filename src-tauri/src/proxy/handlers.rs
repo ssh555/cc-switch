@@ -22,7 +22,7 @@ use super::{
     providers::{
         codex_chat_common::extract_reasoning_field_text,
         codex_chat_history::record_responses_sse_stream,
-        codex_responses_sse::stamp_sequence_numbers,
+        codex_responses_sse::{self, stamp_sequence_numbers},
         get_adapter, get_claude_api_format,
         streaming::create_anthropic_sse_stream,
         streaming_codex_anthropic::{
@@ -1289,6 +1289,7 @@ async fn handle_responses_for_app(
     )
     .await?;
     let endpoint = endpoint_with_query(&uri, responses_endpoint.path());
+    let guardian_review = super::forwarder::is_codex_guardian_review_request(&headers, &body);
 
     let is_stream = body
         .get("stream")
@@ -1353,6 +1354,7 @@ async fn handle_responses_for_app(
             is_stream,
             connection_guard,
             codex_tool_context,
+            guardian_review,
         )
         .await;
     }
@@ -1908,6 +1910,7 @@ async fn handle_codex_chat_to_responses_transform(
     is_stream: bool,
     connection_guard: Option<ActiveConnectionGuard>,
     tool_context: transform_codex_chat::CodexToolContext,
+    guardian_review: bool,
 ) -> Result<axum::response::Response, ProxyError> {
     let (response, mut terminal_hook) = response.take_success_terminal_hook();
     let status = response.status();
@@ -1920,7 +1923,7 @@ async fn handle_codex_chat_to_responses_transform(
         return handle_codex_chat_error_response(response, ctx, status, is_stream).await;
     }
 
-    if is_stream || response.is_sse() {
+    if !guardian_review && (is_stream || response.is_sse()) {
         let stream = response.bytes_stream();
         let sse_stream = create_responses_sse_stream_from_chat_with_context(stream, tool_context);
         let sse_stream = stamp_sequence_numbers(sse_stream);
@@ -2022,7 +2025,6 @@ async fn handle_codex_chat_to_responses_transform(
         return Ok((headers, body).into_response());
     }
 
-    let _connection_guard = connection_guard;
     let body_timeout =
         if ctx.app_config.auto_failover_enabled && ctx.app_config.non_streaming_timeout > 0 {
             std::time::Duration::from_secs(ctx.app_config.non_streaming_timeout as u64)
@@ -2032,6 +2034,13 @@ async fn handle_codex_chat_to_responses_transform(
     let (mut response_headers, status, body_bytes) =
         read_decoded_body(response, ctx.tag, body_timeout).await?;
     let body_str = String::from_utf8_lossy(&body_bytes);
+    if guardian_review {
+        log::warn!(
+            "[Codex] Guardian upstream response body (bytes={}): {}",
+            body_bytes.len(),
+            body_str
+        );
+    }
     let chat_response: Value = match serde_json::from_slice(&body_bytes) {
         Ok(value) => value,
         // 与 Claude 侧 handle_claude_transform 对称的兜底嗅探（#2234）：
@@ -2063,7 +2072,22 @@ async fn handle_codex_chat_to_responses_transform(
     let successful_terminal =
         terminal_hook.is_some() && terminal_value_response_succeeded(&chat_response);
     // The upstream has already billed this request even if output conversion fails.
-    let chat_response = transform::unwrap_chat_completion_envelope(chat_response);
+    let mut chat_response = transform::unwrap_chat_completion_envelope(chat_response);
+    if guardian_review {
+        let dropped = transform_codex_chat::drop_unnamed_guardian_tool_calls(&mut chat_response);
+        if dropped > 0 {
+            log::warn!(
+                "[Codex] Ignored {dropped} unnamed Guardian tool call(s) because assistant text is present"
+            );
+        }
+        if let Some(original_len) =
+            transform_codex_chat::complete_guardian_assessment_json(&mut chat_response)
+        {
+            log::warn!(
+                "[Codex] Completed Guardian Chat assessment JSON structure (original_len={original_len})"
+            );
+        }
+    }
     let usage = chat_response.get("usage").and_then(|usage| {
         TokenUsage::from_codex_response(&json!({
             "id": chat_response["id"].as_str().filter(|id| !id.is_empty())
@@ -2141,6 +2165,19 @@ async fn handle_codex_chat_to_responses_transform(
         )
         .await;
 
+    if guardian_review && is_stream {
+        let events = codex_responses_sse::responses_sse_events_from_response(&responses_response);
+        let sse_stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
+        return build_codex_sse_response(
+            sse_stream,
+            ctx,
+            state,
+            status,
+            connection_guard,
+            terminal_hook,
+        );
+    }
+
     strip_entity_headers_for_rebuilt_body(&mut response_headers);
     strip_hop_by_hop_response_headers(&mut response_headers);
     // Builder::header 是 append 语义；不先 remove 会和上游 Content-Type 双发。
@@ -2199,7 +2236,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         let sse_stream =
             create_responses_sse_stream_from_anthropic_with_context(stream, codex_tool_context);
         let sse_stream = stamp_sequence_numbers(sse_stream);
-        return build_codex_anthropic_sse_response(
+        return build_codex_sse_response(
             sse_stream,
             ctx,
             state,
@@ -2249,7 +2286,7 @@ async fn handle_codex_anthropic_to_responses_transform(
             responses_sse_events_from_anthropic_message(&anthropic_response, codex_tool_context);
         let sse_stream = futures::stream::iter(events.into_iter().map(Ok::<Bytes, std::io::Error>));
         let sse_stream = stamp_sequence_numbers(sse_stream);
-        return build_codex_anthropic_sse_response(
+        return build_codex_sse_response(
             sse_stream,
             ctx,
             state,
@@ -2348,7 +2385,7 @@ async fn handle_codex_anthropic_to_responses_transform(
         })
 }
 
-fn build_codex_anthropic_sse_response(
+fn build_codex_sse_response(
     sse_stream: impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     ctx: &RequestContext,
     state: &ProxyState,
@@ -2375,7 +2412,9 @@ fn build_codex_anthropic_sse_response(
             move |events, first_token_ms| {
                 let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap_or_default();
                 if !usage.has_billable_tokens() {
-                    log::debug!("[Codex] Anthropic streaming response usage is all-zero or missing, skipping usage recording");
+                    log::debug!(
+                        "[Codex] Buffered response usage is all-zero or missing, skipping usage recording"
+                    );
                     return;
                 }
                 let model = usage
@@ -4666,6 +4705,7 @@ data: [DONE]\n\n";
             false,
             None,
             Default::default(),
+            false,
         )
         .await
         .unwrap_err();
@@ -4675,6 +4715,72 @@ data: [DONE]\n\n";
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).unwrap();
         assert_eq!(totals, (1, 32, 12, 8));
+    }
+
+    #[tokio::test]
+    async fn guardian_incomplete_json_structure_becomes_responses_sse() {
+        use crate::mode::stack::StackTarget;
+        use crate::provider::Provider;
+        use crate::proxy::{
+            handler_context::RequestContext, hyper_client::ProxyResponse, server::ProxyState,
+        };
+        use serde_json::json;
+
+        let state = ProxyState::for_test(Arc::new(Database::memory().unwrap()));
+        state.config.write().await.enable_logging = false;
+        let ctx = RequestContext::new(
+            &state,
+            &json!({"model": "ccs-deepseek/DeepSeek-V4-Flash", "stream": true}),
+            &HeaderMap::new(),
+            crate::app_config::AppType::Codex,
+            "Codex",
+            "codex",
+            Some(StackTarget {
+                provider: Provider::with_id("test".into(), "Test".into(), json!({}), None),
+                upstream_model: "DeepSeek-V4-Flash".into(),
+                original_model: "ccs-deepseek/DeepSeek-V4-Flash".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let chat = json!({
+            "id": "chatcmpl_guardian",
+            "model": "DeepSeek-V4-Flash",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "\"risk_level\":\"low\",\"user_authorization\":\"high\",\"outcome\":\"allow\",\"rationale\":\"authorized.\""
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 32, "completion_tokens": 12, "total_tokens": 44}
+        });
+        let upstream = ProxyResponse::buffered(
+            StatusCode::OK,
+            HeaderMap::new(),
+            Bytes::from(chat.to_string()),
+        );
+
+        let response = super::handle_codex_chat_to_responses_transform(
+            upstream,
+            &ctx,
+            &state,
+            true,
+            None,
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let rendered = String::from_utf8(body.to_vec()).unwrap();
+        assert!(rendered.contains("event: response.created"));
+        assert!(rendered.contains("event: response.output_item.done"));
+        assert!(rendered.contains("event: response.completed"));
+        assert!(rendered.contains("\\\"outcome\\\":\\\"allow\\\""));
+        assert!(rendered.contains("\\\"risk_level\\\":\\\"low\\\""));
     }
 
     #[tokio::test]
@@ -5571,8 +5677,10 @@ mod copilot_native_responses_tests {
                 let tools = transform_codex_chat::build_codex_tool_context_from_request(
                     &json!({"input":[{"type":"compaction_trigger"}]}),
                 );
-                handle_codex_chat_to_responses_transform(upstream, &ctx, &state, true, None, tools)
-                    .await
+                handle_codex_chat_to_responses_transform(
+                    upstream, &ctx, &state, true, None, tools, false,
+                )
+                .await
             } else {
                 handle_codex_late_arguments_repair(upstream, &ctx, &state, true, None).await
             }
