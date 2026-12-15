@@ -2,7 +2,7 @@ param(
     [switch]$SkipInstall,
     [switch]$Deploy,
     [switch]$Launch,
-    [string]$BuildRoot = 'D:\APP\CCSwitchBuild',
+    [string]$BuildRoot = 'D:\APP\CCSwitchBuild-v4055',
     [string]$RuntimeRoot = 'D:\APP\CCSwitch',
     [string]$StoreDir = 'D:\APP\pnpm-store'
 )
